@@ -7093,3 +7093,33 @@ function richAbbProductHtml(catalogNumber: string): string {
 function htmlAttributeJson(value: unknown): string {
   return JSON.stringify(value).replace(/&/g, "&amp;").replace(/'/g, "&#39;");
 }
+
+describe("SCE redesigned product page (partData JSON)", () => {
+  it("reads specs and the product image from the hidden partData input when the labelled table is absent", () => {
+    const data = {
+      image: { file: "/images/sce-7kj0604ssst.png", alt: "SCE-7KJ0604SSST" },
+      pnData: {
+        Data: { PartNumber: "SCE-7KJ0604SSST", Description: "S.S. Sanitary Sloping Top Junction Enclosure", Hght: 6.5, Wdth: 5.5, Dpth: 4, PriceCode: "S8", CatalogPage: 266, ShipWeight: 5 },
+        Price: "$882.82",
+        Labels: [{ Label: "Gasket", Value: "FDA Guideline 21 CFR 177.2600" }]
+      },
+      indStand: { IndStand: "IS25", NEMA: "Type 3R, 4, 4X, 12 and Type 13" }
+    };
+    const encoded = JSON.stringify(data).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+    const html = `<html><head><title>SCE-7KJ0604SSST Information</title></head><body><h1>SCE-7KJ0604SSST</h1><input type='hidden' id='partData' value='${encoded}'></body></html>`;
+    const result = parseSceProductPage("SCE-7KJ0604SSST", fetched(html, "https://www.saginawcontrol.com/partnumber_info/?n=SCE-7KJ0604SSST"));
+
+    expect(result.status).toBe("found");
+    expect(result.attributes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ group: "Product Specifications", name: "Height", value: '6.50"' }),
+      expect.objectContaining({ group: "Product Specifications", name: "Width", value: '5.50"' }),
+      expect.objectContaining({ group: "Product Specifications", name: "Depth", value: '4.00"' }),
+      expect.objectContaining({ name: "Weight", value: "5 lbs" }),
+      expect.objectContaining({ name: "Gasket", value: "FDA Guideline 21 CFR 177.2600" }),
+      expect.objectContaining({ group: "Industry Standards", name: "NEMA" })
+    ]));
+    expect(result.documents).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "image", url: "https://www.saginawcontrol.com/images/sce-7kj0604ssst.png" })
+    ]));
+  });
+});

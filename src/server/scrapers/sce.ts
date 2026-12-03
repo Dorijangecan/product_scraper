@@ -167,7 +167,13 @@ export function parseSceProductPage(
   const h1 = cleanText($("h1").first().text());
   const title = (pageTitle.split(" - ")[0] || h1 || catalogNumber).trim();
 
-  attributes.push(...parseProductSpecificationAttributes($, detail.effectiveUrl));
+  const labelledSpecAttributes = parseProductSpecificationAttributes($, detail.effectiveUrl);
+  attributes.push(...labelledSpecAttributes);
+  // SCE's redesigned partnumber_info page no longer prints the labelled specification table; the same
+  // data ships as JSON in <input id="partData">. Read it only when the labelled table is absent, so
+  // pages that still use the table are parsed exactly as before.
+  const partData = labelledSpecAttributes.length ? undefined : parseScePartData($);
+  if (partData) attributes.push(...scePartDataAttributes(partData, detail.effectiveUrl));
   const description = findSceDescription(attributes);
   if (description) {
     attributes.push({
@@ -246,7 +252,7 @@ export function parseSceProductPage(
     });
   });
 
-  const image = findProductImage($, catalogNumber, detail.effectiveUrl);
+  const image = findProductImage($, catalogNumber, detail.effectiveUrl) ?? (partData ? scePartDataImage(partData, catalogNumber, detail.effectiveUrl) : undefined);
   if (image) {
     documents.push({
       type: "image",
@@ -323,6 +329,74 @@ export function parseSceProductPage(
     documents: cleanDocuments,
     sources
   };
+}
+
+interface ScePartData {
+  image?: { file?: string; alt?: string };
+  pnData?: {
+    Data?: {
+      PartNumber?: string;
+      Description?: string;
+      Hght?: number;
+      Wdth?: number;
+      Dpth?: number;
+      PriceCode?: string;
+      CatalogPage?: number;
+      ShipWeight?: number;
+    };
+    Price?: string;
+    Labels?: Array<{ Label?: string; Value?: string }>;
+  };
+  construction?: string[];
+  info?: { application?: string; finish?: string };
+  indStand?: Record<string, string | undefined>;
+}
+
+function parseScePartData($: cheerio.CheerioAPI): ScePartData | undefined {
+  const raw = $("input#partData").attr("value");
+  if (!raw) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as ScePartData) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function scePartDataAttributes(data: ScePartData, sourceUrl: string): AttributeRecord[] {
+  const attributes: AttributeRecord[] = [];
+  const add = (group: string, name: string, value: unknown) => {
+    const text = cleanText(value === undefined || value === null ? "" : String(value));
+    if (!text) return;
+    attributes.push({ group, name, value: text, sourceUrl, sourceType: "official", parser: "sce-product-page", confidence: 0.96 });
+  };
+  const inches = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? `${value.toFixed(2)}"` : undefined);
+  const part = data.pnData?.Data;
+  add("Product Specifications", "Part Number", part?.PartNumber);
+  add("Product Specifications", "Description", part?.Description);
+  add("Product Specifications", "Height", inches(part?.Hght));
+  add("Product Specifications", "Width", inches(part?.Wdth));
+  add("Product Specifications", "Depth", inches(part?.Dpth));
+  add("Product Specifications", "Weight", typeof part?.ShipWeight === "number" ? `${part.ShipWeight} lbs` : undefined);
+  add("Product Specifications", "Price Code", part?.PriceCode);
+  add("Product Specifications", "List Price", data.pnData?.Price);
+  add("Product Specifications", "Catalog Page", part?.CatalogPage);
+  for (const label of data.pnData?.Labels ?? []) {
+    if (label.Label) add("Product Specifications", label.Label, label.Value);
+  }
+  for (const [name, value] of Object.entries(data.indStand ?? {})) {
+    if (name !== "IndStand") add("Industry Standards", name, value);
+  }
+  for (const line of data.construction ?? []) add("Construction", "Construction", line);
+  add("Application", "Application", data.info?.application);
+  add("Finish", "Finish", data.info?.finish);
+  return attributes;
+}
+
+function scePartDataImage(data: ScePartData, catalogNumber: string, baseUrl: string): { url: string; label: string } | undefined {
+  const file = data.image?.file;
+  if (!file || !file.toLowerCase().includes(catalogNumber.toLowerCase())) return undefined;
+  return { url: new URL(file, baseUrl).toString(), label: `Product image - ${catalogNumber}` };
 }
 
 function findExactDetailUrl(catalogNumber: string, html: string): string | undefined {

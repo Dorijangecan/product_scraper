@@ -76,6 +76,20 @@ export class ABBConnector implements ManufacturerConnector {
       return abbOfficialMissingResult(catalogNumber, searchLookup);
     }
     if (!exactGlobalSearch && !searchLookup.fetched && !context.imageOnly) {
+      // ABB's PIS endpoints never answer for an id they do not know: they accept the connection
+      // and hang, so "unknown SKU" and "ABB is down" both look like a timeout (EP1810K burned the
+      // whole 255 s item budget in generic fallback this way). Tell them apart with a canary — a
+      // product ABB is known to publish. If ABB answers that one promptly, the outage explanation
+      // is gone and this SKU is simply absent.
+      if (await abbPisIsResponsive(context)) {
+        return {
+          ...abbOfficialMissingResult(catalogNumber, { ...searchLookup, fetched: undefined }),
+          diagnostics: {
+            terminal: { reason: "official-catalog-not-found", skipNetworkFallback: true },
+            notes: ["ABB PIS answered a known-good canary but never answered for this id; treated as not listed. Network fallback skipped."]
+          }
+        };
+      }
       return {
         ...emptyResult("abb", catalogNumber, "ABB official product search did not respond."),
         // A search/API timeout is not evidence that the catalog number is absent. Leave the
@@ -1389,6 +1403,23 @@ async function fetchAbbPisApiResult(
     // The page/locale path remains the compatibility fallback when the PIS API is unavailable.
     return undefined;
   }
+}
+
+const ABB_PIS_CANARY_ID = "1SDA126190R1";
+let abbPisCanary: { at: number; ok: boolean } | undefined;
+
+/** True when ABB's PIS API promptly returns data for a product it is known to publish. */
+async function abbPisIsResponsive(context: ScrapeContext): Promise<boolean> {
+  if (abbPisCanary && Date.now() - abbPisCanary.at < 60_000) return abbPisCanary.ok;
+  let ok = false;
+  try {
+    const probe = await fetchAbbPisApiResult(ABB_PIS_CANARY_ID, [ABB_PIS_CANARY_ID], undefined, context, "en");
+    ok = Boolean(probe && hasAbbPisData(probe));
+  } catch {
+    ok = false;
+  }
+  abbPisCanary = { at: Date.now(), ok };
+  return ok;
 }
 
 /** `200 {}` with no keys — PIS's answer for an id it has no record of. */
