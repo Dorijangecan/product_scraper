@@ -232,47 +232,152 @@ async function loadSitemapIndex(context: ScrapeContext): Promise<IcotekSitemapIn
   return promise;
 }
 
+/** normalized part number → canonical page, filled family by family from the cached `product-variants` lists */
+const variantPages = new Map<string, string>();
+const familyScans = new Map<string, Promise<void>>();
+const NEIGHBOR_FAMILIES = 5;
+
+/** Test seam: forget the process-wide sitemap index and everything learned from family scans. */
+export function resetIcotekCaches(): void {
+  sitemapIndexCache = undefined;
+  variantPages.clear();
+  familyScans.clear();
+}
+
+/**
+ * Part number → canonical product page, cheapest evidence first. Every step only yields a URL that the
+ * family's own variant list names for EXACTLY this part number, and the page itself is identity-checked
+ * afterwards, so a wrong family costs a request, never a wrong product.
+ *   1. a sitemap product page ending in `-<part number>`;
+ *   2. variants already learned from families scanned earlier in this process;
+ *   3. the family that owns the variant picture (`<part number>_*.png`) — also for `68341.200`, whose V2A
+ *      variant shares the picture of `68341`;
+ *   4. families that own the numerically nearest known part numbers (icotek numbers a series in a block, so
+ *      42907 sits beside 42897);
+ *   5. every other family from the sitemaps, until the item's soft time target passes. Progress is kept
+ *      process-wide, so later items continue where this one stopped.
+ */
 async function resolveIcotekProductUrl(catalogNumber: string, context: ScrapeContext, attemptedUrls: string[]): Promise<string | undefined> {
   const key = normalizePartNumber(catalogNumber);
   attemptedUrls.push(SITEMAP_PRODUCTS, SITEMAP_IMAGES);
   const index = await loadSitemapIndex(context);
-  const direct = index.productPages.get(key);
+  const direct = index.productPages.get(key) ?? variantPages.get(key);
   if (direct) return direct;
 
-  const familyUrl = index.imageFamilies.get(key);
-  if (!familyUrl) return undefined;
-  attemptedUrls.push(familyUrl);
-  const familyPage = await fetchIcotekPage(familyUrl, context);
-  const family = extractIcotekProduct(familyPage.text);
-  const languageId = extractIcotekLanguageId(familyPage.text);
-  const parentId = stringValue(family?.parentId) ?? stringValue(family?.id);
-  if (!parentId || !languageId) return undefined;
+  const tried = new Set<string>();
+  const tryFamily = async (familyUrl: string | undefined, cache = true): Promise<string | undefined> => {
+    if (!familyUrl || tried.has(familyUrl)) return undefined;
+    tried.add(familyUrl);
+    attemptedUrls.push(familyUrl);
+    try {
+      await scanFamily(familyUrl, context, cache);
+    } catch (error) {
+      if (context.signal?.aborted) throw error;
+      return undefined;
+    }
+    return variantPages.get(key);
+  };
 
-  const variantsUrl = `${ICOTEK_BASE}/api/cached/product-variants?parentId=${encodeURIComponent(parentId)}&languageId=${encodeURIComponent(languageId)}`;
-  attemptedUrls.push(variantsUrl);
-  const variants = await fetchIcotekText(variantsUrl, context, { accept: "application/json" });
-  return variantPageUrl(variants.text, catalogNumber, familyUrl);
+  const baseKey = key.replace(/\.\d+$/, "");
+  for (const familyUrl of [index.imageFamilies.get(key), baseKey !== key ? index.imageFamilies.get(baseKey) : undefined]) {
+    const found = await tryFamily(familyUrl);
+    if (found) return found;
+  }
+  for (const familyUrl of nearestFamilies(index, key, NEIGHBOR_FAMILIES)) {
+    const found = await tryFamily(familyUrl);
+    if (found) return found;
+  }
+  for (const familyUrl of allFamilyPages(index)) {
+    if (context.deadline?.softTargetPassed()) break;
+    const found = await tryFamily(familyUrl, false);
+    if (found) return found;
+  }
+  return undefined;
 }
 
-export function variantPageUrl(rawJson: string, catalogNumber: string, familyUrl: string): string | undefined {
+/** Families owning the numerically closest part numbers that the sitemaps do know. */
+export function nearestFamilies(index: IcotekSitemapIndex, key: string, limit: number): string[] {
+  const target = Number.parseFloat(key.replace(/[^0-9.]/g, "").replace(/^(\d+)\.(\d+).*$/, "$1"));
+  if (!Number.isFinite(target)) return [];
+  const known: Array<{ distance: number; page: string }> = [];
+  for (const map of [index.imageFamilies, index.productPages]) {
+    for (const [part, page] of map) {
+      const value = Number.parseFloat(part.replace(/[^0-9.]/g, "").replace(/^(\d+)\.(\d+).*$/, "$1"));
+      if (Number.isFinite(value)) known.push({ distance: Math.abs(value - target), page });
+    }
+  }
+  known.sort((left, right) => left.distance - right.distance);
+  const pages: string[] = [];
+  for (const entry of known) {
+    if (!pages.includes(entry.page)) pages.push(entry.page);
+    if (pages.length >= limit) break;
+  }
+  return pages;
+}
+
+function allFamilyPages(index: IcotekSitemapIndex): string[] {
+  const pages = [...new Set([...index.germanAlternates.keys(), ...index.imageFamilies.values(), ...index.productPages.values()])];
+  // Pages without a part number in their URL are families or stand-alone products; the numbered ones are
+  // already indexed individually, so they go last.
+  const numbered = (url: string) => /-\d[\d.]*$/.test(url);
+  return [...pages.filter((url) => !numbered(url)), ...pages.filter(numbered)];
+}
+
+/** Read one page's family and learn every variant its cached `product-variants` list names. */
+function scanFamily(pageUrl: string, context: ScrapeContext, cache: boolean): Promise<void> {
+  const existing = familyScans.get(pageUrl);
+  if (existing) return existing;
+  const scan = (async () => {
+    const page = await fetchIcotekText(pageUrl, context, {}, cache);
+    const product = extractIcotekProduct(page.text);
+    const languageId = extractIcotekLanguageId(page.text);
+    const parentId = stringValue(product?.parentId) ?? stringValue(product?.id);
+    if (parentId && languageId) {
+      const variantsUrl = `${ICOTEK_BASE}/api/cached/product-variants?parentId=${encodeURIComponent(parentId)}&languageId=${encodeURIComponent(languageId)}`;
+      try {
+        const variants = await fetchIcotekText(variantsUrl, context, { accept: "application/json" }, cache);
+        for (const [part, url] of parseVariantPages(variants.text, pageUrl)) if (!variantPages.has(part)) variantPages.set(part, url);
+      } catch (error) {
+        if (context.signal?.aborted) throw error;
+      }
+    }
+    // A stand-alone product page (e.g. `imas-connect/at-d16`) has no `-<part number>` in its URL and no
+    // numbered picture, so its own record is the only place its number appears. A variant list's canonical
+    // URL for the same number, when there is one, wins.
+    const own = stringValue(product?.productNumber);
+    if (own && !variantPages.has(normalizePartNumber(own))) variantPages.set(normalizePartNumber(own), pageUrl);
+  })();
+  familyScans.set(pageUrl, scan);
+  scan.catch(() => {
+    if (familyScans.get(pageUrl) === scan) familyScans.delete(pageUrl);
+  });
+  return scan;
+}
+
+/** Every `productNumber → canonical page` a family's variant list names. */
+export function parseVariantPages(rawJson: string, familyUrl: string): Map<string, string> {
+  const pages = new Map<string, string>();
   let list: unknown;
   try {
     list = JSON.parse(rawJson);
   } catch {
-    return undefined;
+    return pages;
   }
   const elements = Array.isArray(list) ? list : list && typeof list === "object" ? Object.values(list as Record<string, unknown>) : [];
+  const language = new URL(familyUrl).pathname.split("/")[1] || "en";
   for (const element of elements) {
     if (!element || typeof element !== "object") continue;
     const record = element as IcotekProduct;
-    if (!samePartNumber(stringValue(record.productNumber), catalogNumber)) continue;
+    const part = stringValue(record.productNumber);
     const custom = (record.translated as IcotekProduct | undefined)?.customFields as IcotekProduct | undefined;
     const seo = stringValue(custom?.productSeoUrl) ?? stringValue((record.customFields as IcotekProduct | undefined)?.productSeoUrl);
-    if (!seo) return undefined;
-    const language = new URL(familyUrl).pathname.split("/")[1] || "en";
-    return `${ICOTEK_BASE}/${language}${seo.startsWith("/") ? seo : `/${seo}`}`;
+    if (part && seo) pages.set(normalizePartNumber(part), `${ICOTEK_BASE}/${language}${seo.startsWith("/") ? seo : `/${seo}`}`);
   }
-  return undefined;
+  return pages;
+}
+
+export function variantPageUrl(rawJson: string, catalogNumber: string, familyUrl: string): string | undefined {
+  return parseVariantPages(rawJson, familyUrl).get(normalizePartNumber(catalogNumber));
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -347,8 +452,10 @@ export function buildIcotekResult(
     documents.push({
       type: "datasheet", label: "Data sheet", url: datasheet, sourceUrl: productUrl, sourceType: "official",
       parser: ICOTEK_PARSER, stage: ICOTEK_PARSER, confidence: 0.95,
-      // One PDF covers a whole series (e.g. every TUBE PC/BS size); mining it would attribute a sibling's
-      // column to this part number. The link is kept, the PDF is not enriched.
+      // Measured on 10 part-specific datasheets: mining them added only junk ("Feature", "A4", "Parsed
+      // document") and overwrote better site values (shorter certificate list, a different minimum temperature,
+      // a multi-IP `protection`). Series PDFs additionally mix sibling columns. The link is kept, the PDF is not
+      // enriched — the shop record is the source of truth.
       enrichable: false
     });
   }
@@ -364,10 +471,23 @@ export function buildIcotekResult(
   if (protection?.length === 1) normalized.protection = protection[0];
   else delete normalized.protection;
   if (!(weight > 0)) delete normalized.weight;
-  // The shared normalizer reads a lone `Length` as "D <n> x L <n>" (a tube's diameter is NOT its length;
-  // icotek publishes the Ø only in marketing text). Without a real width/height/depth/diameter property
-  // the composed value is a guess, so it is dropped — the plain `Length` attribute stays exported.
-  if (!hasHousingDimension(groups)) delete normalized.dimensions;
+  // The shared normalizer reads these from free text and from look-alike labels. Measured on 143 icotek parts:
+  // "For wall thickness" is the PANEL the part mounts in (not its own wall), "Screw material: ... zinc plated"
+  // became the part's finish, and an RGB luminaire's name became its colour. Each field therefore needs its own
+  // explicitly named property, or it stays empty.
+  if (![...groups.keys()].some((key) => /^colou?r$/.test(key))) delete normalized.color;
+  if (![...groups.keys()].some((key) => /^(?:finish|surface(?: finish)?|surface treatment|coating|plating)$/.test(key))) delete normalized.finish;
+  if (!groups.has("wall thickness")) delete normalized.wallThickness;
+  // Dimensions are composed here, from the exactly-named Height/Width/Length/Depth properties only. Fed the whole
+  // attribute list, the shared normalizer let "Min. cut-out width: 0 mm" overwrite a real Width (KEL-ERM:
+  // "22 x 0 x 147 mm"), took "Length connecting cable" for the length, and read a lone `Length` as
+  // "D 25 mm x L 25 mm" (a tube's diameter is NOT its length). A zero means "not published".
+  const dimensionAttributes = attributes.filter((attribute) =>
+    /^(?:height|width|length|depth)$/i.test(attribute.name) && (Number.parseFloat(attribute.value.replace(",", ".")) || 0) > 0
+  );
+  const composed = dimensionAttributes.length ? normalizeFields(dimensionAttributes, []).dimensions : undefined;
+  if (composed && hasHousingDimension(groups) && !/^D (\S+(?: \S+)?) x L \1$/.test(composed)) normalized.dimensions = composed;
+  else delete normalized.dimensions;
   const supply = groups.get("operating voltage")?.values[0]?.match(/^\d+(?:[.,]\d+)?(?:\s*-\s*\d+(?:[.,]\d+)?)?\s*V(?:\s*(?:AC|DC|AC\/DC))?/i)?.[0];
   if (supply) normalized.voltage = cleanText(supply);
 
@@ -464,7 +584,14 @@ export function germanIcotekUrl(index: IcotekSitemapIndex, productUrl: string, p
   const germanFamily = familyPath ? index.germanAlternates.get(new URL(familyPath, ICOTEK_BASE).href) : undefined;
   if (!germanFamily) return undefined;
   const directory = germanFamily.slice(0, germanFamily.lastIndexOf("/"));
-  const leaf = productUrl.slice(productUrl.lastIndexOf("/") + 1);
+  const englishLeaf = productUrl.slice(productUrl.lastIndexOf("/") + 1);
+  const englishFamilySlug = familyPath ? familyPath.slice(familyPath.lastIndexOf("/") + 1) : "";
+  const germanFamilySlug = germanFamily.slice(germanFamily.lastIndexOf("/") + 1);
+  // The slug itself is translated ("kel-dp-round" -> "kel-dp-rund"), so the German leaf is the German family
+  // slug plus the English leaf's own "-<part number>" suffix, not the English leaf verbatim.
+  const leaf = englishFamilySlug && englishLeaf.startsWith(`${englishFamilySlug}-`)
+    ? `${germanFamilySlug}${englishLeaf.slice(englishFamilySlug.length)}`
+    : englishLeaf;
   return directory && leaf ? `${directory}/${leaf}` : undefined;
 }
 
@@ -472,10 +599,11 @@ export function germanIcotekUrl(index: IcotekSitemapIndex, productUrl: string, p
 // Small helpers
 // ---------------------------------------------------------------------------------------------------
 
-async function fetchIcotekText(url: string, context: ScrapeContext, extraHeaders: Record<string, string> = {}): Promise<FetchedText> {
+async function fetchIcotekText(url: string, context: ScrapeContext, extraHeaders: Record<string, string> = {}, cache = true): Promise<FetchedText> {
   const policy = context.manufacturer.fetchPolicy;
   return context.http.fetchText(url, {
     timeoutMs: policy?.timeoutMs ?? 20000,
+    cache,
     maxAttempts: policy?.maxAttempts ?? 2,
     retryBackoffMs: policy?.retryBackoffMs,
     headers: {

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { getManufacturerConfig } from "../src/server/config/manufacturers.js";
 import {
   IcotekConnector,
@@ -8,7 +8,9 @@ import {
   extractIcotekLanguageId,
   extractIcotekProduct,
   germanIcotekUrl,
+  nearestFamilies,
   parseIcotekSitemaps,
+  resetIcotekCaches,
   variantPageUrl
 } from "../src/server/scrapers/icotek.js";
 import type { ScrapeContext } from "../src/server/scrapers/types.js";
@@ -101,6 +103,8 @@ const IMAGES_XML = `<?xml version="1.0"?><urlset>
 </url></urlset>`;
 
 describe("icotek (ICO) connector", () => {
+  beforeEach(() => resetIcotekCaches());
+
   it("is registered with the requested manufacturer identity", () => {
     expect(getManufacturerConfig("ico")).toMatchObject({ id: "ico", canonicalName: "icotek", shortName: "ICO", homepageUrl: "https://www.icotek.com/en" });
   });
@@ -245,5 +249,106 @@ describe("icotek (ICO) connector", () => {
     const result = await new IcotekConnector().scrape("00000", context);
     expect(result.status).toBe("failed");
     expect(result.productUrl).toBeUndefined();
+  });
+
+  const VARIANTS = (parts: string[]) => JSON.stringify(parts.map((part) => ({
+    productNumber: part, translated: { customFields: { productSeoUrl: `/products/cable-grommets/st-${part}` } }
+  })));
+
+  it("orders families by the numerically nearest part numbers the sitemaps know", () => {
+    const index = parseIcotekSitemaps("", `<urlset>
+<url><loc>https://www.icotek.com/en/products/a</loc><image:image><image:loc>https://p/x/11111_A.png</image:loc></image:image></url>
+<url><loc>https://www.icotek.com/en/products/b</loc><image:image><image:loc>https://p/x/42897_B.png</image:loc></image:image></url>
+<url><loc>https://www.icotek.com/en/products/c</loc><image:image><image:loc>https://p/x/42950_C.png</image:loc></image:image></url></urlset>`);
+    expect(nearestFamilies(index, "42907", 2)).toEqual(["https://www.icotek.com/en/products/b", "https://www.icotek.com/en/products/c"]);
+    expect(nearestFamilies(index, "68341.200", 1)).toEqual(["https://www.icotek.com/en/products/c"]);
+  });
+
+  it("finds a variant the sitemaps never name through the family of its numeric neighbour", async () => {
+    const family = productRecord({ id: "98bd65207ee83bfd17ebb0db971eddf9", parentId: "98bd65207ee83bfd17ebb0db971eddf9", productNumber: "42897" });
+    const sitemapImages = `<urlset><url><loc>https://www.icotek.com/en/products/cable-grommets/st</loc><image:image><image:loc>https://p/x/42897_ST.svg</image:loc></image:image></url></urlset>`;
+    const context = stubContext({
+      "https://www.icotek.com/en/seo/sitemaps/sitemap-products.xml": PRODUCTS_XML,
+      "https://www.icotek.com/en/seo/sitemaps/sitemap-image.xml": sitemapImages,
+      "https://www.icotek.com/en/products/cable-grommets/st": productPage(family),
+      [`https://www.icotek.com/api/cached/product-variants?parentId=98bd65207ee83bfd17ebb0db971eddf9&languageId=${LANGUAGE_ID}`]: VARIANTS(["42897", "42907"]),
+      "https://www.icotek.com/en/products/cable-grommets/st-42907": productPage(productRecord({ productNumber: "42907", customFields: {} }))
+    });
+    const result = await new IcotekConnector().scrape("42907", context);
+    expect(result.productUrl).toBe("https://www.icotek.com/en/products/cable-grommets/st-42907");
+    expect(result.catalogNumber).toBe("42907");
+  });
+
+  it("finds a stand-alone product page whose URL carries no part number by scanning the sitemap pages", async () => {
+    const standalone = productRecord({ id: "ccccddddeeeeffff0000111122223333", parentId: null, productNumber: "39984", customFields: {} });
+    const productsXml = `<urlset><url><loc>https://www.icotek.com/en/products/imas-connect/at-d16</loc></url></urlset>`;
+    const context = stubContext({
+      "https://www.icotek.com/en/seo/sitemaps/sitemap-products.xml": productsXml,
+      "https://www.icotek.com/en/seo/sitemaps/sitemap-image.xml": "<urlset></urlset>",
+      "https://www.icotek.com/en/products/imas-connect/at-d16": productPage(standalone),
+      [`https://www.icotek.com/api/cached/product-variants?parentId=ccccddddeeeeffff0000111122223333&languageId=${LANGUAGE_ID}`]: "[]"
+    });
+    const result = await new IcotekConnector().scrape("39984", context);
+    expect(result.productUrl).toBe("https://www.icotek.com/en/products/imas-connect/at-d16");
+  });
+
+  it("builds the German page from the translated family slug", () => {
+    const index = parseIcotekSitemaps(`<urlset>
+<url><loc>https://www.icotek.com/en/products/cable-entry-plates/kel-dp-round</loc><xhtml:link rel="alternate" hreflang="de" href="https://www.icotek.com/de/produkte/kabeldurchfuehrung/kel-dp-rund"/></url></urlset>`, "");
+    const product = productRecord({ customFields: { productFamilyUrl: "/en/products/cable-entry-plates/kel-dp-round" } });
+    expect(germanIcotekUrl(index, "https://www.icotek.com/en/products/cable-entry-plates/kel-dp-round-50535", product))
+      .toBe("https://www.icotek.com/de/produkte/kabeldurchfuehrung/kel-dp-rund-50535");
+  });
+
+  it("composes dimensions only from Height/Width/Length/Depth, never from cut-out or cable lengths", () => {
+    const build = (properties: ReturnType<typeof property>[]) =>
+      buildIcotekResult("68341", "https://x/y", { statusCode: 200, fetchedAt: "now" }, productRecord({ properties })).normalized.dimensions;
+    // KEL-ERM: a real Width must survive "Min. cut-out width: 0 mm".
+    expect(build([property("Length", "147 mm"), property("Height", "22 mm"), property("Width", "65 mm"), property("Min. cut-out width", "0 mm")]))
+      .toBe("22 x 65 x 147 mm");
+    // ALU-LINE: the connecting cable is not the luminaire.
+    expect(build([property("Width", "26.2 mm"), property("Length connecting cable", "3000 mm"), property("Length", "448 mm"), property("Height", "56.5 mm")]))
+      .toBe("56.5 x 26.2 x 448 mm");
+    // A zero is "not published", and two widths (B1/B2) are not one Width.
+    expect(build([property("Length", "10 mm"), property("Width", "0 mm"), property("Height", "5 mm")])).not.toMatch(/\b0 /);
+    expect(build([property("Length", "26 mm"), property("Height", "50 mm"), property("Width B1", "109 mm"), property("Width B2", "92 mm")]))
+      .not.toMatch(/109|92/);
+  });
+
+  it("keeps colour, finish and wall thickness only when the shop names that property itself", () => {
+    const build = (properties: ReturnType<typeof property>[], name = "TUBE PC 7W CVS | 360 mm | RGB") =>
+      buildIcotekResult("1", "https://x/y", { statusCode: 200, fetchedAt: "now" }, productRecord({ properties, name, translated: { name } })).normalized;
+    const panel = build([
+      property("Screw material", "Mild steel, galvanically zinc plated"),
+      property("For wall thickness", "1,5 - 2,5 mm"), property("For min. wall thickness", "1.5 mm")
+    ]);
+    expect(panel.finish).toBeUndefined();
+    expect(panel.wallThickness).toBeUndefined();
+    expect(panel.color).toBeUndefined();
+    expect(build([property("Colour", "black")], "KEL plate").color).toBe("black");
+  });
+
+  it("drops the D = L artifact the shared normalizer builds from a lone Length", () => {
+    const result = buildIcotekResult("42907", "https://x/y", { statusCode: 200, fetchedAt: "now" }, productRecord({
+      properties: [property("Diameter D1", "4.5 mm"), property("Length", "25 mm")]
+    }));
+    expect(result.normalized.dimensions).toBeUndefined();
+  });
+
+  it("resolves a `.200` variant through the family of its base part number and still demands the exact number", async () => {
+    const family = productRecord({ id: "aaaabbbbccccddddeeeeffff00001111", parentId: null, productNumber: "68341" });
+    const sitemapImages = `<urlset><url><loc>https://www.icotek.com/en/products/cable-entry-systems/kel-erm-vario</loc><image:image><image:loc>https://p/x/68341_KEL.svg</image:loc></image:image></url></urlset>`;
+    const context = stubContext({
+      "https://www.icotek.com/en/seo/sitemaps/sitemap-products.xml": PRODUCTS_XML,
+      "https://www.icotek.com/en/seo/sitemaps/sitemap-image.xml": sitemapImages,
+      "https://www.icotek.com/en/products/cable-entry-systems/kel-erm-vario": productPage(family),
+      [`https://www.icotek.com/api/cached/product-variants?parentId=aaaabbbbccccddddeeeeffff00001111&languageId=${LANGUAGE_ID}`]: JSON.stringify([
+        { productNumber: "68341", translated: { customFields: { productSeoUrl: "/products/cable-entry-systems/kel-erm-vario-68341" } } },
+        { productNumber: "68341.200", translated: { customFields: { productSeoUrl: "/products/cable-entry-systems/kel-erm-vario-68341.200" } } }
+      ]),
+      "https://www.icotek.com/en/products/cable-entry-systems/kel-erm-vario-68341.200": productPage(productRecord({ productNumber: "68341.200", customFields: {} }))
+    });
+    const result = await new IcotekConnector().scrape("68341.200", context);
+    expect(result.productUrl).toBe("https://www.icotek.com/en/products/cable-entry-systems/kel-erm-vario-68341.200");
   });
 });
