@@ -630,6 +630,25 @@ const builtInManufacturerConfigs: Record<string, ManufacturerConfig> = {
     },
     fallbackSources: []
   },
+  ico: {
+    id: "ico",
+    canonicalName: "icotek",
+    shortName: "ICO",
+    rateLimitMs: 1000,
+    concurrency: 3,
+    // Product pages are found through the public sitemaps (never the robots-disallowed /search); each
+    // page carries the full Shopware product record in its __NUXT_DATA__ payload — see scrapers/icotek.ts.
+    officialBaseUrls: ["https://www.icotek.com", "https://pim.icotek.com"],
+    homepageUrl: "https://www.icotek.com/en",
+    fetchPolicy: {
+      timeoutMs: 20000,
+      maxAttempts: 2,
+      retryBackoffMs: 500,
+      acceptLanguage: "en-GB,en;q=0.9",
+      referer: "https://www.icotek.com/en"
+    },
+    fallbackSources: []
+  },
   reer: {
     id: "reer",
     canonicalName: "ReeR Safety",
