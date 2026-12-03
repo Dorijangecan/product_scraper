@@ -4178,7 +4178,7 @@ function extractDelimitedPlainTextSpecAttributes(text: string, sourceUrl: string
   // The delimiter is captured, not skipped: without one this function is mining a bare run of words, and
   // the value then has to earn its place (see isUsefulDelimitedPlainTextSpecValue).
   const pattern = new RegExp(
-    `(?:^|[\\s,;|])(${labelPattern})\\s*(:|-)?\\s+(.{1,180}?)(?=\\s+(?:${labelPattern})\\s*(?::|-)?\\s+|$)`,
+    `(?:^|[\\s,;|])(${labelPattern})\\s*(:|-)?\\s+(.{1,180}?)(?=\\s+(?:${labelPattern})\\s*(?::|-)?\\s+|\\s+#{1,6}\\s|\\s+\\*\\s|$)`,
     "gi"
   );
   for (const match of text.matchAll(pattern)) {
